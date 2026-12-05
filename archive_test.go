@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -143,4 +144,50 @@ func TestReaderError(t *testing.T) {
 	if !errors.Is(err, errBoom) {
 		t.Fatalf("got %v, want %v", err, errBoom)
 	}
+}
+
+func TestUseAfterClose(t *testing.T) {
+	ar, err := OpenReader(bytes.NewReader(makeTar(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := ar.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ar.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ar.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if _, err := ar.Next(); !errors.Is(err, fs.ErrClosed) {
+		t.Errorf("Next: %v", err)
+	}
+	if _, err := h.Read(make([]byte, 1)); !errors.Is(err, fs.ErrClosed) {
+		t.Errorf("Read: %v", err)
+	}
+	if err := h.Skip(); !errors.Is(err, fs.ErrClosed) {
+		t.Errorf("Skip: %v", err)
+	}
+}
+
+func TestFinalizer(t *testing.T) {
+	done := make(chan struct{})
+	func() {
+		ar, err := OpenReader(bytes.NewReader(makeTar(t)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		runtime.AddCleanup(ar, func(struct{}) { close(done) }, struct{}{})
+	}()
+	for range 10 {
+		runtime.GC()
+		select {
+		case <-done:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Fatal("unreferenced Archive was never collected")
 }

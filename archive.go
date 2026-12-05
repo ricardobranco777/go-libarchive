@@ -31,6 +31,7 @@ import "C"
 import (
 	"errors"
 	"io"
+	"io/fs"
 	"runtime"
 	"runtime/cgo"
 	"strings"
@@ -67,9 +68,14 @@ type Header struct {
 // It implements io.Reader. It returns 0, io.EOF when the entry is fully read.
 func (h *Header) Read(p []byte) (int, error) {
 	a := h.a
+	if a.c == nil {
+		return 0, fs.ErrClosed
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
+	defer runtime.KeepAlive(a)
+
 	for range maxRetries {
 		n := C.archive_read_data(a.c, unsafe.Pointer(&p[0]), C.size_t(len(p)))
 		switch {
@@ -91,6 +97,11 @@ func (h *Header) Read(p []byte) (int, error) {
 // Skip entry by draining data for non-io.Seeker readers
 func (h *Header) Skip() error {
 	a := h.a
+	if a.c == nil {
+		return fs.ErrClosed
+	}
+	defer runtime.KeepAlive(a)
+
 	if r := C.archive_read_data_skip(a.c); r != C.ARCHIVE_OK && r != C.ARCHIVE_WARN {
 		return a.wrapError("archive_read_data_skip")
 	}
@@ -108,7 +119,7 @@ type readerState struct {
 // Archive is an opened libarchive reader.
 type Archive struct {
 	c      *C.struct_archive
-	handle cgo.Handle
+	handle cgo.Handle   // refers to rs, not to the Archive, so the finalizer can run
 	rs     *readerState // streaming state for OpenReader
 }
 
@@ -154,6 +165,11 @@ func (a *Archive) wrapError(message string) error {
 // Next advances to the next entry in the archive.
 // It returns io.EOF when there are no more entries.
 func (a *Archive) Next() (*Header, error) {
+	if a.c == nil {
+		return nil, fs.ErrClosed
+	}
+	defer runtime.KeepAlive(a)
+
 	entry := C.archive_entry_new()
 	if entry == nil {
 		return nil, errors.New("libarchive: archive_entry_new failed")
@@ -220,11 +236,13 @@ func (a *Archive) newHeader(entry *C.struct_archive_entry) *Header {
 }
 
 // Close closes the archive and frees associated C resources.
-// It is safe to call multiple times.
+// It is safe to call multiple times. Using the archive or any
+// of its headers after Close returns fs.ErrClosed.
 func (a *Archive) Close() error {
 	if a.c == nil {
 		return nil
 	}
+	runtime.SetFinalizer(a, nil)
 	r := C.archive_read_free(a.c)
 	a.c = nil
 	if a.handle != 0 {
@@ -260,7 +278,7 @@ func (rs *readerState) readResult(a *C.struct_archive, err error) C.ssize_t {
 
 //export goReadCallback
 func goReadCallback(a *C.struct_archive, clientData C.uintptr_t, buf *unsafe.Pointer) C.ssize_t {
-	rs := cgo.Handle(uintptr(clientData)).Value().(*Archive).rs
+	rs := cgo.Handle(uintptr(clientData)).Value().(*readerState)
 
 	if err := rs.pending; err != nil {
 		rs.pending = nil
@@ -284,7 +302,7 @@ func goReadCallback(a *C.struct_archive, clientData C.uintptr_t, buf *unsafe.Poi
 
 //export goSeekCallback
 func goSeekCallback(a *C.struct_archive, clientData C.uintptr_t, offset C.int64_t, whence C.int) C.int64_t {
-	rs := cgo.Handle(uintptr(clientData)).Value().(*Archive).rs
+	rs := cgo.Handle(uintptr(clientData)).Value().(*readerState)
 
 	// SEEK_SET, SEEK_CUR and SEEK_END match io.SeekStart, io.SeekCurrent and io.SeekEnd.
 	n, err := rs.seeker.Seek(int64(offset), int(whence))
@@ -325,7 +343,7 @@ func OpenReader(r io.Reader) (*Archive, error) {
 		}
 	}
 
-	ar.handle = cgo.NewHandle(ar)
+	ar.handle = cgo.NewHandle(ar.rs)
 
 	if ar.rs.seeker != nil {
 		if C.archive_read_set_seek_callback(ar.c, C.seek_cb()) != C.ARCHIVE_OK {
