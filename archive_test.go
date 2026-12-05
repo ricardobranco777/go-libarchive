@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"os"
 	"testing"
 	"time"
 )
@@ -79,6 +80,25 @@ func TestHeaders(t *testing.T) {
 	}
 	if h := got["sym"]; h == nil || h.Linkname != "small" || h.Mode()&fs.ModeSymlink == 0 {
 		t.Errorf("symlink: %+v", h)
+	}
+}
+
+// A pipe is an *os.File, which implements io.Seeker but cannot seek.
+func TestPipe(t *testing.T) {
+	data := makeTar(t)
+	for _, skip := range []bool{false, true} {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			_, _ = w.Write(data)
+			_ = w.Close()
+		}()
+		if got := readAll(t, r, skip); len(got) != 5 {
+			t.Errorf("skip=%v: got %d entries, want 5", skip, len(got))
+		}
+		_ = r.Close()
 	}
 }
 

@@ -99,6 +99,7 @@ func (h *Header) Skip() error {
 
 type readerState struct {
 	r       io.Reader
+	seeker  io.Seeker      // nil if r is not actually seekable
 	buf     unsafe.Pointer // C memory, as libarchive keeps using it after the callback returns
 	pending error          // error returned by r along with data, reported on the next read
 	err     error          // last error from r, exposed through Error.Err
@@ -285,15 +286,14 @@ func goReadCallback(a *C.struct_archive, clientData C.uintptr_t, buf *unsafe.Poi
 func goSeekCallback(a *C.struct_archive, clientData C.uintptr_t, offset C.int64_t, whence C.int) C.int64_t {
 	rs := cgo.Handle(uintptr(clientData)).Value().(*Archive).rs
 
-	if s, ok := rs.r.(io.Seeker); ok {
-		n, err := s.Seek(int64(offset), int(whence))
-		if err == nil {
-			rs.pending = nil
-			return C.int64_t(n)
-		}
+	// SEEK_SET, SEEK_CUR and SEEK_END match io.SeekStart, io.SeekCurrent and io.SeekEnd.
+	n, err := rs.seeker.Seek(int64(offset), int(whence))
+	if err != nil {
 		rs.setError(a, err)
+		return C.ARCHIVE_FATAL
 	}
-	return C.ARCHIVE_FATAL
+	rs.pending = nil
+	return C.int64_t(n)
 }
 
 //export goCloseCallback
@@ -317,11 +317,17 @@ func OpenReader(r io.Reader) (*Archive, error) {
 		return nil, errors.New("libarchive: out of memory")
 	}
 
+	// Only let libarchive seek if r really supports it: types like *os.File
+	// implement io.Seeker even when they wrap a pipe.
+	if s, ok := r.(io.Seeker); ok {
+		if _, err := s.Seek(0, io.SeekCurrent); err == nil {
+			ar.rs.seeker = s
+		}
+	}
+
 	ar.handle = cgo.NewHandle(ar)
 
-	// If the underlying reader also implements io.Seeker,
-	// tell libarchive it can try to seek.
-	if _, ok := r.(io.Seeker); ok {
+	if ar.rs.seeker != nil {
 		if C.archive_read_set_seek_callback(ar.c, C.seek_cb()) != C.ARCHIVE_OK {
 			err := ar.wrapError("archive_read_set_seek_callback")
 			_ = ar.Close()
