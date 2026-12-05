@@ -25,7 +25,6 @@ import "C"
 import (
 	"errors"
 	"io"
-	"os"
 	"runtime"
 	"runtime/cgo"
 	"strings"
@@ -36,12 +35,12 @@ import (
 // Header represents a single entry (file, dir, symlink, ...) in an archive.
 type Header struct {
 	Pathname string    // Name of file entry
-	Linkname string    // Target name of link
+	Linkname string    // Target name of symlink or hardlink
 	Uname    string    // User name of owner
 	Gname    string    // Group name of owner
 	Uid      int64     // User ID of owner
 	Gid      int64     // Group ID of owner
-	Modified time.Time // Modification time
+	Modified time.Time // Modification time (zero if not set)
 	UnixMode uint32    // Permission and mode bits
 	a        *Archive
 	size     int64 // Logical file size in bytes
@@ -129,31 +128,7 @@ func (a *Archive) Next() (*Header, error) {
 		return nil, io.EOF
 
 	case C.ARCHIVE_OK:
-		st := C.archive_entry_stat(entry)
-
-		// We can't use stat info as st_mtime / st_mtime_nsec may not exist
-		sec := int64(C.archive_entry_mtime(entry))
-		nsec := int64(C.archive_entry_mtime_nsec(entry))
-
-		symlink := ""
-		if C.archive_entry_filetype(entry) == C.AE_IFLNK {
-			symlink = C.GoString(C.archive_entry_symlink(entry))
-		}
-
-		pathname := strings.TrimRight(C.GoString(C.archive_entry_pathname(entry)), string(os.PathSeparator))
-
-		h := &Header{
-			Pathname: pathname,
-			Linkname: symlink,
-			UnixMode: uint32(st.st_mode),
-			Uid:      int64(st.st_uid),
-			Gid:      int64(st.st_gid),
-			Uname:    C.GoString(C.archive_entry_uname(entry)),
-			Gname:    C.GoString(C.archive_entry_gname(entry)),
-			Modified: time.Unix(sec, nsec),
-			a:        a,
-			size:     int64(st.st_size),
-		}
+		h := a.newHeader(entry)
 		C.archive_entry_free(entry)
 		return h, nil
 
@@ -161,6 +136,46 @@ func (a *Archive) Next() (*Header, error) {
 		C.archive_entry_free(entry)
 		return nil, wrapArchiveError(a.c, "archive_read_next_header2")
 	}
+}
+
+// entryString prefers the UTF-8 form of a string, as is customary in Go,
+// and falls back to the raw multibyte form if conversion fails.
+func entryString(utf8, mbs *C.char) string {
+	if utf8 != nil {
+		return C.GoString(utf8)
+	}
+	return C.GoString(mbs)
+}
+
+func (a *Archive) newHeader(entry *C.struct_archive_entry) *Header {
+	pathname := entryString(C.archive_entry_pathname_utf8(entry), C.archive_entry_pathname(entry))
+	// Archive paths always use '/'. Keep "/" itself intact.
+	if p := strings.TrimRight(pathname, "/"); p != "" {
+		pathname = p
+	}
+
+	h := &Header{
+		Pathname: pathname,
+		UnixMode: uint32(C.archive_entry_mode(entry)),
+		Uid:      int64(C.archive_entry_uid(entry)),
+		Gid:      int64(C.archive_entry_gid(entry)),
+		Uname:    entryString(C.archive_entry_uname_utf8(entry), C.archive_entry_uname(entry)),
+		Gname:    entryString(C.archive_entry_gname_utf8(entry), C.archive_entry_gname(entry)),
+		a:        a,
+		size:     int64(C.archive_entry_size(entry)),
+	}
+
+	if C.archive_entry_mtime_is_set(entry) != 0 {
+		h.Modified = time.Unix(int64(C.archive_entry_mtime(entry)), int64(C.archive_entry_mtime_nsec(entry)))
+	}
+
+	if C.archive_entry_filetype(entry) == C.AE_IFLNK {
+		h.Linkname = entryString(C.archive_entry_symlink_utf8(entry), C.archive_entry_symlink(entry))
+	} else if C.archive_entry_hardlink(entry) != nil {
+		h.Linkname = entryString(C.archive_entry_hardlink_utf8(entry), C.archive_entry_hardlink(entry))
+	}
+
+	return h
 }
 
 // Close closes the archive and frees associated C resources.
