@@ -1,5 +1,3 @@
-//go:build ignore
-
 /* SPDX-License-Identifier: BSD-2-Clause */
 
 package main
@@ -43,7 +41,7 @@ func main() {
 		if h.IsDir() {
 			t = "/"
 		}
-		fmt.Printf("%s%s/%s %5d %s %s%s", libarchive.StrMode(h.UnixMode), h.Uname, h.Gname, h.Size(), formatTime(h.ModTime()), h.Name(), t)
+		fmt.Printf("%s%s/%s %5d %s %s%s", libarchive.StrMode(int(h.UnixMode)), h.Uname, h.Gname, h.Size(), formatTime(h.ModTime()), h.Name(), t)
 		if h.Linkname != "" {
 			fmt.Printf(" -> %s", h.Linkname)
 		}
