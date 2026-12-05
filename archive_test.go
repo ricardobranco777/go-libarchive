@@ -5,6 +5,7 @@ package archive
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"io"
 	"io/fs"
 	"testing"
@@ -78,5 +79,48 @@ func TestHeaders(t *testing.T) {
 	}
 	if h := got["sym"]; h == nil || h.Linkname != "small" || h.Mode()&fs.ModeSymlink == 0 {
 		t.Errorf("symlink: %+v", h)
+	}
+}
+
+// emptyReader returns (0, nil) between every chunk of data.
+type emptyReader struct {
+	r     io.Reader
+	empty bool
+}
+
+func (e *emptyReader) Read(p []byte) (int, error) {
+	e.empty = !e.empty
+	if e.empty {
+		return 0, nil
+	}
+	return e.r.Read(p[:min(len(p), 512)])
+}
+
+func TestEmptyReads(t *testing.T) {
+	if got := readAll(t, &emptyReader{r: bytes.NewReader(makeTar(t))}, false); len(got) != 5 {
+		t.Errorf("got %d entries, want 5", len(got))
+	}
+}
+
+var errBoom = errors.New("boom")
+
+type failReader struct{ r io.Reader }
+
+func (f *failReader) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	if err == io.EOF {
+		return n, errBoom
+	}
+	return n, err
+}
+
+func TestReaderError(t *testing.T) {
+	data := makeTar(t)
+	err := Walk(&failReader{r: bytes.NewReader(data[:1024])}, func(h *Header) error {
+		_, err := io.Copy(io.Discard, h)
+		return err
+	})
+	if !errors.Is(err, errBoom) {
+		t.Fatalf("got %v, want %v", err, errBoom)
 	}
 }

@@ -5,6 +5,7 @@ package archive
 /*
 #include <archive.h>
 #include <archive_entry.h>
+#include <errno.h>
 #include <stdlib.h>
 extern ssize_t goReadCallback(struct archive*, uintptr_t, void**);
 extern int64_t goSeekCallback(struct archive*, uintptr_t, int64_t, int);
@@ -19,6 +20,11 @@ static int my_libarchive_open(struct archive *a, uintptr_t client_data) {
 static archive_seek_callback *seek_cb() {
 	return (archive_seek_callback *)goSeekCallback;
 }
+
+// archive_set_error is variadic, which cgo cannot call directly.
+static void my_set_error(struct archive *a, int code, const char *msg) {
+	archive_set_error(a, code, "%s", msg);
+}
 */
 import "C"
 
@@ -32,8 +38,15 @@ import (
 	"unsafe"
 )
 
-// maxRetries bounds how often an operation returning ARCHIVE_RETRY is retried.
-const maxRetries = 100
+const (
+	// readBufSize is the size of the buffer handed to libarchive by the read callback.
+	readBufSize = 32 * 1024
+	// maxEmptyReads is how many consecutive (0, nil) reads are tolerated
+	// before giving up with io.ErrNoProgress (same limit as bufio).
+	maxEmptyReads = 100
+	// maxRetries bounds how often an operation returning ARCHIVE_RETRY is retried.
+	maxRetries = 100
+)
 
 // Header represents a single entry (file, dir, symlink, ...) in an archive.
 type Header struct {
@@ -53,12 +66,12 @@ type Header struct {
 //
 // It implements io.Reader. It returns 0, io.EOF when the entry is fully read.
 func (h *Header) Read(p []byte) (int, error) {
+	a := h.a
 	if len(p) == 0 {
 		return 0, nil
 	}
-
 	for range maxRetries {
-		n := C.archive_read_data(h.a.c, unsafe.Pointer(&p[0]), C.size_t(len(p)))
+		n := C.archive_read_data(a.c, unsafe.Pointer(&p[0]), C.size_t(len(p)))
 		switch {
 		case n > 0:
 			return int(n), nil
@@ -69,23 +82,26 @@ func (h *Header) Read(p []byte) (int, error) {
 			// Non-fatal: any data is still buffered, so just try again.
 			continue
 		default:
-			return 0, wrapArchiveError(h.a.c, "archive_read_data")
+			return 0, a.wrapError("archive_read_data")
 		}
 	}
-	return 0, wrapArchiveError(h.a.c, "archive_read_data")
+	return 0, a.wrapError("archive_read_data")
 }
 
 // Skip entry by draining data for non-io.Seeker readers
 func (h *Header) Skip() error {
-	if r := C.archive_read_data_skip(h.a.c); r != C.ARCHIVE_OK && r != C.ARCHIVE_WARN {
-		return wrapArchiveError(h.a.c, "archive_read_data_skip")
+	a := h.a
+	if r := C.archive_read_data_skip(a.c); r != C.ARCHIVE_OK && r != C.ARCHIVE_WARN {
+		return a.wrapError("archive_read_data_skip")
 	}
 	return nil
 }
 
 type readerState struct {
-	r   io.Reader
-	buf []byte
+	r       io.Reader
+	buf     unsafe.Pointer // C memory, as libarchive keeps using it after the callback returns
+	pending error          // error returned by r along with data, reported on the next read
+	err     error          // last error from r, exposed through Error.Err
 }
 
 // Archive is an opened libarchive reader.
@@ -121,6 +137,19 @@ func newArchive() (*Archive, error) {
 	return ar, nil
 }
 
+// wrapError builds an error from libarchive's error state, attaching
+// the underlying reader's error if that is what caused the failure.
+func (a *Archive) wrapError(message string) error {
+	err := wrapArchiveError(a.c, message)
+	if a.rs != nil && a.rs.err != nil {
+		var e *Error
+		if errors.As(err, &e) {
+			e.Err = a.rs.err
+		}
+	}
+	return err
+}
+
 // Next advances to the next entry in the archive.
 // It returns io.EOF when there are no more entries.
 func (a *Archive) Next() (*Header, error) {
@@ -145,7 +174,7 @@ func (a *Archive) Next() (*Header, error) {
 		// failed, e.g. a name could not be converted to the current locale.
 		return a.newHeader(entry), nil
 	default:
-		return nil, wrapArchiveError(a.c, "archive_read_next_header2")
+		return nil, a.wrapError("archive_read_next_header2")
 	}
 }
 
@@ -201,40 +230,70 @@ func (a *Archive) Close() error {
 		a.handle.Delete()
 		a.handle = 0
 	}
+	if a.rs != nil {
+		C.free(a.rs.buf)
+		a.rs.buf = nil
+	}
 	if r == C.ARCHIVE_OK || r == C.ARCHIVE_WARN {
 		return nil
 	}
 	return errors.New("libarchive: archive_read_free failed")
 }
 
+// setError records err and reports it to libarchive.
+func (rs *readerState) setError(a *C.struct_archive, err error) {
+	rs.err = err
+	msg := C.CString(err.Error())
+	defer C.free(unsafe.Pointer(msg))
+	C.my_set_error(a, C.EIO, msg)
+}
+
+// readResult converts a terminal reader error into a read callback result.
+func (rs *readerState) readResult(a *C.struct_archive, err error) C.ssize_t {
+	if err == io.EOF {
+		return 0
+	}
+	rs.setError(a, err)
+	return C.ARCHIVE_FATAL
+}
+
 //export goReadCallback
 func goReadCallback(a *C.struct_archive, clientData C.uintptr_t, buf *unsafe.Pointer) C.ssize_t {
-	h := cgo.Handle(uintptr(clientData))
-	ar := h.Value().(*Archive)
+	rs := cgo.Handle(uintptr(clientData)).Value().(*Archive).rs
 
-	n, err := ar.rs.r.Read(ar.rs.buf)
-	if n > 0 {
-		*buf = unsafe.Pointer(&ar.rs.buf[0])
-		return C.ssize_t(n)
+	if err := rs.pending; err != nil {
+		rs.pending = nil
+		return rs.readResult(a, err)
 	}
-	if err == io.EOF {
-		return C.ssize_t(0)
+
+	p := unsafe.Slice((*byte)(rs.buf), readBufSize)
+	for range maxEmptyReads {
+		n, err := rs.r.Read(p)
+		if n > 0 {
+			rs.pending = err
+			*buf = rs.buf
+			return C.ssize_t(n)
+		}
+		if err != nil {
+			return rs.readResult(a, err)
+		}
 	}
-	return C.ssize_t(-1)
+	return rs.readResult(a, io.ErrNoProgress)
 }
 
 //export goSeekCallback
 func goSeekCallback(a *C.struct_archive, clientData C.uintptr_t, offset C.int64_t, whence C.int) C.int64_t {
-	h := cgo.Handle(uintptr(clientData))
-	ar := h.Value().(*Archive)
+	rs := cgo.Handle(uintptr(clientData)).Value().(*Archive).rs
 
-	if s, ok := ar.rs.r.(io.Seeker); ok {
+	if s, ok := rs.r.(io.Seeker); ok {
 		n, err := s.Seek(int64(offset), int(whence))
 		if err == nil {
+			rs.pending = nil
 			return C.int64_t(n)
 		}
+		rs.setError(a, err)
 	}
-	return C.int64_t(-1)
+	return C.ARCHIVE_FATAL
 }
 
 //export goCloseCallback
@@ -251,7 +310,11 @@ func OpenReader(r io.Reader) (*Archive, error) {
 
 	ar.rs = &readerState{
 		r:   r,
-		buf: make([]byte, 32*1024),
+		buf: C.malloc(readBufSize),
+	}
+	if ar.rs.buf == nil {
+		_ = ar.Close()
+		return nil, errors.New("libarchive: out of memory")
 	}
 
 	ar.handle = cgo.NewHandle(ar)
@@ -260,14 +323,14 @@ func OpenReader(r io.Reader) (*Archive, error) {
 	// tell libarchive it can try to seek.
 	if _, ok := r.(io.Seeker); ok {
 		if C.archive_read_set_seek_callback(ar.c, C.seek_cb()) != C.ARCHIVE_OK {
-			err := wrapArchiveError(ar.c, "archive_read_set_seek_callback")
+			err := ar.wrapError("archive_read_set_seek_callback")
 			_ = ar.Close()
 			return nil, err
 		}
 	}
 
 	if r := C.my_libarchive_open(ar.c, C.uintptr_t(ar.handle)); r != C.ARCHIVE_OK && r != C.ARCHIVE_WARN {
-		err := wrapArchiveError(ar.c, "archive_read_open")
+		err := ar.wrapError("archive_read_open")
 		_ = ar.Close()
 		return nil, err
 	}

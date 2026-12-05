@@ -15,6 +15,15 @@ import (
 type Error struct {
 	Code int
 	Msg  string
+	Err  error // underlying reader error that caused the failure, if any
+}
+
+// Unwrap returns the underlying reader error, if any.
+func (e *Error) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
 }
 
 func (e *Error) Error() string {
