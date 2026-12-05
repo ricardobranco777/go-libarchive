@@ -10,7 +10,7 @@ extern ssize_t goReadCallback(struct archive*, uintptr_t, void**);
 extern int64_t goSeekCallback(struct archive*, uintptr_t, int64_t, int);
 extern int goCloseCallback(struct archive*, uintptr_t);
 
-static ssize_t my_libarchive_open(struct archive *a, uintptr_t client_data) {
+static int my_libarchive_open(struct archive *a, uintptr_t client_data) {
 	return archive_read_open(a, (void *)client_data, NULL,
 		(archive_read_callback *)goReadCallback,
 		(archive_close_callback *)goCloseCallback);
@@ -31,6 +31,9 @@ import (
 	"time"
 	"unsafe"
 )
+
+// maxRetries bounds how often an operation returning ARCHIVE_RETRY is retried.
+const maxRetries = 100
 
 // Header represents a single entry (file, dir, symlink, ...) in an archive.
 type Header struct {
@@ -54,22 +57,27 @@ func (h *Header) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 
-	n := C.archive_read_data(h.a.c, unsafe.Pointer(&p[0]), C.size_t(len(p)))
-
-	switch {
-	case n > 0:
-		return int(n), nil
-	case n == 0:
-		// End of entry data.
-		return 0, io.EOF
-	default:
-		return 0, wrapArchiveError(h.a.c, "archive_read_data")
+	for range maxRetries {
+		n := C.archive_read_data(h.a.c, unsafe.Pointer(&p[0]), C.size_t(len(p)))
+		switch {
+		case n > 0:
+			return int(n), nil
+		case n == 0:
+			// End of entry data.
+			return 0, io.EOF
+		case n == C.ARCHIVE_RETRY || n == C.ARCHIVE_WARN:
+			// Non-fatal: any data is still buffered, so just try again.
+			continue
+		default:
+			return 0, wrapArchiveError(h.a.c, "archive_read_data")
+		}
 	}
+	return 0, wrapArchiveError(h.a.c, "archive_read_data")
 }
 
 // Skip entry by draining data for non-io.Seeker readers
 func (h *Header) Skip() error {
-	if C.archive_read_data_skip(h.a.c) != C.ARCHIVE_OK {
+	if r := C.archive_read_data_skip(h.a.c); r != C.ARCHIVE_OK && r != C.ARCHIVE_WARN {
 		return wrapArchiveError(h.a.c, "archive_read_data_skip")
 	}
 	return nil
@@ -120,20 +128,23 @@ func (a *Archive) Next() (*Header, error) {
 	if entry == nil {
 		return nil, errors.New("libarchive: archive_entry_new failed")
 	}
+	defer C.archive_entry_free(entry)
 
-	r := C.archive_read_next_header2(a.c, entry)
+	var r C.int
+	for range maxRetries {
+		if r = C.archive_read_next_header2(a.c, entry); r != C.ARCHIVE_RETRY {
+			break
+		}
+	}
+
 	switch r {
 	case C.ARCHIVE_EOF:
-		C.archive_entry_free(entry)
 		return nil, io.EOF
-
-	case C.ARCHIVE_OK:
-		h := a.newHeader(entry)
-		C.archive_entry_free(entry)
-		return h, nil
-
+	case C.ARCHIVE_OK, C.ARCHIVE_WARN:
+		// ARCHIVE_WARN means the header was read but something non-critical
+		// failed, e.g. a name could not be converted to the current locale.
+		return a.newHeader(entry), nil
 	default:
-		C.archive_entry_free(entry)
 		return nil, wrapArchiveError(a.c, "archive_read_next_header2")
 	}
 }
@@ -255,7 +266,7 @@ func OpenReader(r io.Reader) (*Archive, error) {
 		}
 	}
 
-	if C.my_libarchive_open(ar.c, C.uintptr_t(ar.handle)) != C.ARCHIVE_OK {
+	if r := C.my_libarchive_open(ar.c, C.uintptr_t(ar.handle)); r != C.ARCHIVE_OK && r != C.ARCHIVE_WARN {
 		err := wrapArchiveError(ar.c, "archive_read_open")
 		_ = ar.Close()
 		return nil, err
