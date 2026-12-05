@@ -19,19 +19,19 @@ func (h *Header) IsDir() bool {
 // Mode returns the entry's permission bits as an os.FileMode.
 // (Type bits are also included.)
 func (h *Header) Mode() os.FileMode {
-	mode := os.FileMode(h.UnixMode)
+	mode := os.FileMode(h.UnixMode & 0o777)
 
-	if h.UnixMode&04000 != 0 {
+	if h.UnixMode&S_ISUID != 0 {
 		mode |= os.ModeSetuid
 	}
-	if h.UnixMode&02000 != 0 {
+	if h.UnixMode&S_ISGID != 0 {
 		mode |= os.ModeSetgid
 	}
-	if h.UnixMode&01000 != 0 {
+	if h.UnixMode&S_ISVTX != 0 {
 		mode |= os.ModeSticky
 	}
 
-	switch mode & S_IFMT {
+	switch h.UnixMode & S_IFMT {
 	case S_IFBLK:
 		mode |= fs.ModeDevice
 	case S_IFCHR:
